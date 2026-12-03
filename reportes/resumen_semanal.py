@@ -60,8 +60,7 @@ def main():
     now = dt.datetime.fromisoformat(a.now).replace(tzinfo=T.TZ) if a.now else dt.datetime.now(T.TZ)
     ws, we = week_bounds(now)
     hist_from = (ws - dt.timedelta(days=35)).date()
-    users = {u["id"]: (u["firstName"] + " " + u["lastName"]).replace("  ", " ").strip() for u in T.g3("/users?limit=100")["users"]}
-    users = {k: ("Asesor IVN" if "Von Neumann" in v else v) for k, v in users.items()}
+    users = T.get_users()
     stage_names = {}
     R = {"now": now.isoformat(), "week_start": ws.isoformat(), "week_end": we.isoformat(), "programs": {}}
     inweek = lambda s: ws <= T.p(s) < we
@@ -110,6 +109,11 @@ def main():
                 resp.append(max(0, (hum[0] - base).total_seconds() / 3600))
         # 2) embudo(s) del asesor: actividad de la semana, inscritos, etapas
         pdeals = [d for gid in ADVISOR_GROUPS[key] for d in list_group(gid)]
+        valid = set()  # solo etapas de los embudos de asesores (no Lead Qualification)
+        for gid in ADVISOR_GROUPS[key]:
+            for stg in T.g3(f"/dealStages?filters[d_groupid]={gid}&limit=100")["dealStages"]:
+                valid.add(stg["id"])
+                stage_names[stg["id"]] = stg["title"]
         pacts = T.pmap(acts_of, pdeals)
         st_now, st_start = collections.Counter(), collections.Counter()
         by_user = collections.defaultdict(lambda: collections.Counter())
@@ -121,11 +125,12 @@ def main():
                 try:
                     stage_names[sid] = T.g3(f"/dealStages/{sid}")["dealStage"]["title"]
                 except Exception:
-                    stage_names[sid] = sid
+                    stage_names[sid] = "(etapa eliminada)"
             st_now[stage_names[sid]] += 1
             ac = sorted(ac, key=lambda x: x["cdate"])
             before = [x for x in ac if x["dataType"] == "d_stageid" and T.p(x["cdate"]) < ws]
             entered = [x for x in ac if x["dataType"] == "d_groupid" and x["dataAction"] in ADVISOR_GROUPS[key]]
+            before = [x for x in before if x["dataAction"] in valid]
             if T.p(d["cdate"]) < ws and (not entered or T.p(entered[0]["cdate"]) < ws) and before:
                 s0 = before[-1]["dataAction"]
                 if s0 not in stage_names:
@@ -138,7 +143,7 @@ def main():
                 if not inweek(x["cdate"]):
                     continue
                 u = str(x["userid"])
-                if x["dataType"] == "d_stageid":
+                if x["dataType"] == "d_stageid" and x["dataAction"] in valid:
                     s = x["dataAction"]
                     if s not in stage_names:
                         try:

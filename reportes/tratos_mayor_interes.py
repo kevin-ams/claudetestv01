@@ -81,6 +81,18 @@ def search_deals(code, since):
             return out
 
 
+def get_users():
+    out, off = {}, 0
+    while True:
+        r = g3(f"/users?limit=100&offset={off}")
+        for u in r["users"]:
+            nm = ((u.get("firstName") or "") + " " + (u.get("lastName") or "")).replace("  ", " ").strip()
+            out[u["id"]] = "Asesor IVN" if "Von Neumann" in nm else nm
+        off += 100
+        if not r["users"] or off >= int(r.get("meta", {}).get("total", 0) or 0):
+            return out
+
+
 def deal_detail(d):
     notes = g3(f"/deals/{d['id']}/notes?limit=100").get("notes", [])
     acts = g3(f"/deals/{d['id']}/dealActivities?limit=100").get("dealActivities", [])
@@ -101,8 +113,7 @@ def main():
     hist_from = (now - dt.timedelta(days=36)).date()
     recent_from = now - dt.timedelta(days=14)
 
-    users = {u["id"]: (u["firstName"] + " " + u["lastName"]).replace("  ", " ").strip() for u in g3("/users?limit=100")["users"]}
-    users = {k: ("Asesor IVN" if "Von Neumann" in v else v) for k, v in users.items()}
+    users = get_users()
     groups, stages = {}, {}
 
     def gname(gid):
