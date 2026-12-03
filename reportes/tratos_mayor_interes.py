@@ -3,7 +3,7 @@
 
 Uso:  python3 reportes/tratos_mayor_interes.py --out DIR [--now 2026-12-04T07:40]
 Requiere la variable de entorno ACTIVECAMPAIGN_API_KEY.
-Genera en DIR: reporte.html (cuerpo del correo), reporte.txt (versión texto) y datos.json.
+Genera en DIR: correo.html (cuerpo del correo), reporte_completo.html (adjunto), reporte.txt (versión texto) y datos.json.
 Solo lee datos de ActiveCampaign; no modifica nada.
 """
 import argparse, collections, concurrent.futures as cf, datetime as dt, html, json, os, re, statistics, sys, time, urllib.parse, urllib.request
@@ -274,7 +274,9 @@ def main():
         body = render(report, now, start, back, caps)
         if len(body.encode()) < 95000:
             break
-    open(os.path.join(a.out, "reporte.html"), "w").write(body)
+    open(os.path.join(a.out, "reporte_completo.html"), "w").write(body)
+    # Cuerpo corto para el correo (el reporte completo va como adjunto).
+    open(os.path.join(a.out, "correo.html"), "w").write(render(report, now, start, back, (5, 5, 5), short=True))
     open(os.path.join(a.out, "reporte.txt"), "w").write(render_txt(report, now, start))
     print("OK", {k: (v["new_total"], len(v["new_hi"]), len(v["chg"]), len(v["alerts"])) for k, v in report["programs"].items()})
 
@@ -300,17 +302,19 @@ def wa(phone):
     return f'<a href="https://wa.me/{n}">{e(phone)}</a>' if n else "—"
 
 
-TH = 'bgcolor="#1F4E78" align="left" style="color:#fff;font-size:12px"'
-TD = 'valign="top" style="font-size:12px;border-bottom:1px solid #ddd"'
+TH = ""
+TD = ""
+CSS = ("<style>table{border-collapse:collapse;width:100%}th{background:#1F4E78;color:#fff;text-align:left;font-size:12px;padding:4px}"
+       "td{font-size:12px;border-bottom:1px solid #ddd;padding:4px;vertical-align:top}h3{color:#1F4E78}</style>")
 
 
 def table(head, rows):
-    h = "".join(f"<th {TH}>{x}</th>" for x in head)
-    b = "".join("<tr>" + "".join(f"<td {TD}>{c}</td>" for c in r) + "</tr>" for r in rows)
-    return f'<table cellspacing="0" cellpadding="4" width="100%">{"<tr>" + h + "</tr>"}{b}</table><br>'
+    h = "".join(f"<th>{x}</th>" for x in head)
+    b = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
+    return f"<table><tr>{h}</tr>{b}</table><br>"
 
 
-def deal_rows(lst, mode, ciaae=False, cap=25):
+def deal_rows(lst, mode, ciaae=False, cap=25, short=False):
     rows = []
     for i in lst[:cap]:
         link = f'<a href="{APP}/{"contacts" if ciaae else "deals"}/{i["id"]}">#{i["id"]}</a>'
@@ -321,22 +325,22 @@ def deal_rows(lst, mode, ciaae=False, cap=25):
                 ctx = "Nuevo: " + e("; ".join(i["events"]))
             rows.append([link, name, wa(i.get("phone")), f"<b>{i['intent']}</b>", ctx])
             continue
-        ctx = e(i["dijo"] and f'"{i["dijo"][:120]}"' or i["ctx"][:150])
+        ctx = e(i["dijo"] and f'"{i["dijo"][:120]}"' or i["ctx"][:(90 if short else 150)])
         if mode == "chg":
-            ctx = "<b>" + e(" · ".join(i["events"][:4])) + "</b>" + (f"<br>{ctx}" if ctx else "")
+            ctx = "<b>" + e(" · ".join(i["events"][-2:] if short else i["events"][:4])) + "</b>" + ("" if short else (f"<br>{ctx}" if ctx else ""))
         if mode == "alert":
-            ctx = f"Sin gestión de asesor desde que entró ({fdate(i['cdate'])})." + (f"<br>{ctx}" if ctx else "")
+            ctx = f"Sin gestión de asesor desde que entró ({fdate(i['cdate'])})." + ("" if short else (f"<br>{ctx}" if ctx else ""))
         rows.append([link, name, wa(i.get("phone")), e(i["code"]), e(i["stage"] or i["group"]), f"<b>{i['intent'] or '—'}</b>" + (" ★" if i["signal"] else ""), ctx])
-    more = f'<p style="font-size:12px;color:#666">… y {len(lst) - cap} más.</p>' if len(lst) > cap else ""
+    more = f'<p style="font-size:12px;color:#666">… y {len(lst) - cap} más{" (ver adjunto)" if short else ""}.</p>' if len(lst) > cap else ""
     return rows, more
 
 
-def render(R, now, start, back, caps=(25, 15, 10)):
-    o = [f'<div style="font-family:Arial,sans-serif;color:#222;max-width:1000px">',
+def render(R, now, start, back, caps=(25, 15, 10), short=False):
+    o = [CSS, f'<div style="font-family:Arial,sans-serif;color:#222;max-width:1000px">',
          f'<h2 style="color:#1F4E78;margin-bottom:2px">Tratos de Mayor interés</h2>',
          f'<p style="margin-top:0;color:#555">{fdate(now)} {now.year} · cubre desde {fdate(start)} {start:%H:%M} · TDS, CIAAE, ESEC Pregrados 2026 y FABIQ</p>']
     # resumen estadístico
-    o.append('<h3 style="color:#1F4E78">1. Entradas del día y anomalías</h3>')
+    o.append('<h3>1. Entradas del día y anomalías</h3>')
     rows, alerts = [], []
     for k in ("TDS", "CIAAE", "ESEC", "FABIQ"):
         P, S = R["programs"][k], R["stats"][k]
@@ -347,15 +351,18 @@ def render(R, now, start, back, caps=(25, 15, 10)):
                 alerts.append(f"{P['name']} ({fdate(r['day'])}): {r['flag']} — {r['n']} vs. promedio 7 días {r['mean7']}")
     o.append(table(["Programa", "Día", "Entraron", "Prom. 7 días", "Mismo día sem. ant. (prom. 4)", "Prom. 28 días", "Comportamiento"], rows))
     o.append('<p style="font-size:12px;color:#555">Hoy, hasta la hora del reporte: ' + " · ".join(f"{R['programs'][k]['name'].split(' ·')[0]} {R['stats'][k]['today']}" for k in ("TDS", "CIAAE", "ESEC", "FABIQ")) + "</p>")
-    o.append('<p style="font-size:12px;color:#555">Últimos 14 días: ' + "<br>".join(f"<b>{R['programs'][k]['name'].split(' ·')[0]}</b>: " + " ".join(f"{d}={n}" for d, n in R["stats"][k]["last14"]) for k in ("TDS", "CIAAE", "ESEC", "FABIQ")) + "</p>")
+    if short:
+        o.append('<p style="font-size:12px;color:#555"><b>El detalle completo (todas las filas y últimos 14 días) está en el archivo adjunto reporte_completo.html.</b></p>')
+    if not short:
+        o.append('<p style="font-size:12px;color:#555">Últimos 14 días: ' + "<br>".join(f"<b>{R['programs'][k]['name'].split(' ·')[0]}</b>: " + " ".join(f"{d}={n}" for d, n in R["stats"][k]["last14"]) for k in ("TDS", "CIAAE", "ESEC", "FABIQ")) + "</p>")
     if alerts:
-        o.insert(3, '<div style="background:#FFF2CC;border-left:4px solid #BF8F00;padding:8px 10px;margin:8px 0;font-size:13px"><b>Atención:</b><br>' + "<br>".join(e(x) for x in alerts) + "</div>")
+        o.insert(4, '<div style="background:#FFF2CC;border-left:4px solid #BF8F00;padding:8px 10px;margin:8px 0;font-size:13px"><b>Atención:</b><br>' + "<br>".join(e(x) for x in alerts) + "</div>")
     # por programa
     n = 2
     for k in ("TDS", "CIAAE", "ESEC", "FABIQ"):
         P = R["programs"][k]
         ci = P.get("ciaae", False)
-        o.append(f'<h3 style="color:#1F4E78;border-top:2px solid #1F4E78;padding-top:8px">{n}. {e(P["name"])}</h3>')
+        o.append(f'<h3 style="border-top:2px solid #1F4E78;padding-top:8px">{n}. {e(P["name"])}</h3>')
         n += 1
         o.append(f'<p style="font-size:13px">Entraron <b>{P["new_total"]}</b> en el período; <b>{len(P["new_hi"])}</b> con mayor interés.'
                  + (f' {P["in_lq"]} de los nuevos siguen en Lead Qualification (llegan al asesor en unos días).' if P["in_lq"] else "")
@@ -366,7 +373,7 @@ def render(R, now, start, back, caps=(25, 15, 10)):
                 continue
             o.append(f'<p style="margin:6px 0 2px;font-weight:bold;font-size:13px">{title} ({len(lst)})</p>')
             if lst:
-                rows, more = deal_rows(lst, mode, ci, caps[2] if mode == "alert" else caps[1] if mode == "chg" else caps[0])
+                rows, more = deal_rows(lst, mode, ci, caps[2] if mode == "alert" else caps[1] if mode == "chg" else caps[0], short)
                 o.append(table(head, rows) + more)
             else:
                 o.append('<p style="font-size:12px;color:#777;margin:0 0 8px">Ninguno.</p>')
