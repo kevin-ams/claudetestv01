@@ -102,6 +102,7 @@ def main():
     recent_from = now - dt.timedelta(days=14)
 
     users = {u["id"]: (u["firstName"] + " " + u["lastName"]).replace("  ", " ").strip() for u in g3("/users?limit=100")["users"]}
+    users = {k: ("Asesor IVN" if "Von Neumann" in v else v) for k, v in users.items()}
     groups, stages = {}, {}
 
     def gname(gid):
@@ -268,7 +269,12 @@ def main():
         stats[key] = dict(rows=rows, today=d.get(now.date().isoformat(), 0), last14=[(x[5:], d.get(x, 0)) for x in spark])
     report["stats"] = stats
     json.dump(report, open(os.path.join(a.out, "datos.json"), "w"), ensure_ascii=False, default=str)
-    open(os.path.join(a.out, "reporte.html"), "w").write(render(report, now, start, back))
+    # Gmail recorta correos de más de ~102 KB: si el reporte es largo, se muestran menos filas por sección.
+    for caps in ((25, 15, 10), (15, 10, 8), (10, 6, 5), (6, 4, 3)):
+        body = render(report, now, start, back, caps)
+        if len(body.encode()) < 95000:
+            break
+    open(os.path.join(a.out, "reporte.html"), "w").write(body)
     open(os.path.join(a.out, "reporte.txt"), "w").write(render_txt(report, now, start))
     print("OK", {k: (v["new_total"], len(v["new_hi"]), len(v["chg"]), len(v["alerts"])) for k, v in report["programs"].items()})
 
@@ -294,14 +300,14 @@ def wa(phone):
     return f'<a href="https://wa.me/{n}">{e(phone)}</a>' if n else "—"
 
 
-TH = 'style="background:#1F4E78;color:#fff;padding:5px 6px;text-align:left;font-size:12px"'
-TD = 'style="border-bottom:1px solid #ddd;padding:5px 6px;font-size:12px;vertical-align:top"'
+TH = 'bgcolor="#1F4E78" align="left" style="color:#fff;font-size:12px"'
+TD = 'valign="top" style="font-size:12px;border-bottom:1px solid #ddd"'
 
 
 def table(head, rows):
     h = "".join(f"<th {TH}>{x}</th>" for x in head)
     b = "".join("<tr>" + "".join(f"<td {TD}>{c}</td>" for c in r) + "</tr>" for r in rows)
-    return f'<table cellspacing="0" style="border-collapse:collapse;width:100%;margin:4px 0 12px">{"<tr>" + h + "</tr>"}{b}</table>'
+    return f'<table cellspacing="0" cellpadding="4" width="100%">{"<tr>" + h + "</tr>"}{b}</table><br>'
 
 
 def deal_rows(lst, mode, ciaae=False, cap=25):
@@ -315,7 +321,7 @@ def deal_rows(lst, mode, ciaae=False, cap=25):
                 ctx = "Nuevo: " + e("; ".join(i["events"]))
             rows.append([link, name, wa(i.get("phone")), f"<b>{i['intent']}</b>", ctx])
             continue
-        ctx = e(i["dijo"] and f'"{i["dijo"][:140]}"' or i["ctx"][:200])
+        ctx = e(i["dijo"] and f'"{i["dijo"][:120]}"' or i["ctx"][:150])
         if mode == "chg":
             ctx = "<b>" + e(" · ".join(i["events"][:4])) + "</b>" + (f"<br>{ctx}" if ctx else "")
         if mode == "alert":
@@ -325,7 +331,7 @@ def deal_rows(lst, mode, ciaae=False, cap=25):
     return rows, more
 
 
-def render(R, now, start, back):
+def render(R, now, start, back, caps=(25, 15, 10)):
     o = [f'<div style="font-family:Arial,sans-serif;color:#222;max-width:1000px">',
          f'<h2 style="color:#1F4E78;margin-bottom:2px">Tratos de Mayor interés</h2>',
          f'<p style="margin-top:0;color:#555">{fdate(now)} {now.year} · cubre desde {fdate(start)} {start:%H:%M} · TDS, CIAAE, ESEC Pregrados 2026 y FABIQ</p>']
@@ -360,7 +366,7 @@ def render(R, now, start, back):
                 continue
             o.append(f'<p style="margin:6px 0 2px;font-weight:bold;font-size:13px">{title} ({len(lst)})</p>')
             if lst:
-                rows, more = deal_rows(lst, mode, ci, 15 if mode == "alert" else 25)
+                rows, more = deal_rows(lst, mode, ci, caps[2] if mode == "alert" else caps[1] if mode == "chg" else caps[0])
                 o.append(table(head, rows) + more)
             else:
                 o.append('<p style="font-size:12px;color:#777;margin:0 0 8px">Ninguno.</p>')
