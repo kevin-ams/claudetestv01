@@ -2,14 +2,14 @@
 """Reporte diario "Tratos de Mayor interés" (TDS, CIAAE, ESEC Pregrados 2026, FABIQ).
 
 Uso:  python3 reportes/tratos_mayor_interes.py --out DIR [--now 2026-12-04T07:40]
-Requiere las variables de entorno ACTIVECAMPAIGN_API_KEY y ACTIVECAMPAIGN_API_URL.
+Requiere la variable de entorno ACTIVECAMPAIGN_API_KEY.
 Genera en DIR: reporte.html (cuerpo del correo), reporte.txt (versión texto) y datos.json.
 Solo lee datos de ActiveCampaign; no modifica nada.
 """
 import argparse, collections, concurrent.futures as cf, datetime as dt, html, json, os, re, statistics, sys, time, urllib.parse, urllib.request
 
 API_KEY = os.environ.get("ACTIVECAMPAIGN_API_KEY", "")
-BASE = (os.environ.get("ACTIVECAMPAIGN_API_URL") or "https://galileo96250.api-us1.com").rstrip("/")
+BASE = "https://galileo96250.api-us1.com"  # host de la API (la variable ACTIVECAMPAIGN_API_URL apunta a la app web)
 B3 = BASE + "/api/3"
 APP = "https://galileo96250.activehosted.com/app"
 TZ = dt.timezone(dt.timedelta(hours=-6))  # Guatemala
