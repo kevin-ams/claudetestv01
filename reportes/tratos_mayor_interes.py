@@ -189,7 +189,7 @@ def main():
         new_hi = sorted([i for i in hi if i["new"]], key=lambda i: (-i["intent"], i["cdate"]))
         chg = sorted([i for i in hi if not i["new"] and i["events"]], key=lambda i: -i["intent"])
         alerts = sorted([i for i in hi if not i["human"] and i["status"] == "0" and (now - p(i["cdate"])) > dt.timedelta(hours=48)
-                         and "Inscrito" not in i["stage"] and "Perdido" not in i["stage"]], key=lambda i: (-i["intent"], i["cdate"]))
+                         and not any(w in i["stage"] for w in ("Inscrito", "Perdido", "Cerrado", "Inactivo", "NO APLICA"))], key=lambda i: (-i["intent"], i["cdate"]))
         for i in new_hi[:30] + chg[:30] + alerts[:15]:
             i.update(contact(i["contact"]))
         report["programs"][key] = dict(name=P["name"], daily=daily, new_total=sum(1 for i in items if i["new"]), new_hi=new_hi, chg=chg, alerts=alerts,
