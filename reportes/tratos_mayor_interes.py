@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Reporte diario "Tratos de Mayor interés" (TDS, CIAAE, ESEC Pregrados 2026, FABIQ).
+
+Uso:  python3 reportes/tratos_mayor_interes.py --out DIR [--now 2026-12-04T07:40]
+Requiere las variables de entorno ACTIVECAMPAIGN_API_KEY y ACTIVECAMPAIGN_API_URL.
+Genera en DIR: reporte.html (cuerpo del correo), reporte.txt (versión texto) y datos.json.
+Solo lee datos de ActiveCampaign; no modifica nada.
+"""
+import argparse, collections, concurrent.futures as cf, datetime as dt, html, json, os, re, statistics, sys, time, urllib.parse, urllib.request
+
+API_KEY = os.environ.get("ACTIVECAMPAIGN_API_KEY", "")
+BASE = (os.environ.get("ACTIVECAMPAIGN_API_URL") or "https://galileo96250.api-us1.com").rstrip("/")
+B3 = BASE + "/api/3"
+APP = "https://galileo96250.activehosted.com/app"
+TZ = dt.timezone(dt.timedelta(hours=-6))  # Guatemala
+AUTO = {"0", "1", "76", "106", "107", "196"}  # automatizaciones, integración, agente IA
+
+PROGRAMS = {
+    "TDS": dict(name="TDS · IVN Dr. Miguel Morales", codes=["TDS"], groups={"225", "260"}),
+    "ESEC": dict(name="ESEC Pregrados 2026", codes=["DBD", "TF", "DVS", "LICOMU", "LIE", "DDPW", "LMF", "DRC"], groups={"225", "270"}),
+    "FABIQ": dict(name="FABIQ", codes=["INQ", "LAN", "LQF", "LAC", "MAH", "MBM", "MNDH", "MPCS", "TEHSB", "MEF", "MF"], groups={"225", "251", "252", "253", "254", "255", "256"}),
+}
+CIAAE_TAG = "4398"
+SIGNAL = re.compile(r"link de inscrip|enlace de inscrip|me quiero inscribir|quiero inscribirme|ya (me )?inscrib|ya pagu|ya pag[oó]|listo para inscribirse|pasos (para|de) inscrip|c[oó]mo me inscribo", re.I)
+
+
+def _get(url, tries=6):
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"Api-Token": API_KEY})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.load(r)
+        except Exception:
+            time.sleep(min(30, 2 * (i + 1)))
+    raise RuntimeError("No se pudo leer de ActiveCampaign: " + url.split("?")[0].replace(API_KEY, "***"))
+
+
+def g3(path):
+    return _get(B3 + path)
+
+
+def v1(action, **params):
+    q = urllib.parse.urlencode(dict(api_key=API_KEY, api_action=action, api_output="json", **params))
+    return _get(BASE + "/admin/api.php?" + q)
+
+
+def pmap(fn, items, workers=6):
+    with cf.ThreadPoolExecutor(workers) as ex:
+        return list(ex.map(fn, items))
+
+
+def p(s):
+    return dt.datetime.fromisoformat(s)
+
+
+def clean(t):
+    t = re.sub(r"<br\s*/?>", "\n", t or "")
+    return html.unescape(re.sub(r"<[^>]+>", " ", t))
+
+
+def one(t):
+    return re.sub(r"\s+", " ", clean(t)).strip()
+
+
+def field(t, k):
+    m = re.search(k + r":\s*(.*?)(?:\n\s*(?:Carrera|Estado|Calificación|Resumen|Lo que dijo|Dudas sin resolver|Qué hacer|Plantilla|Mensaje enviado|Key Signals|Profile Fit|Rationale):|$)", t, re.S)
+    return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+
+
+# ---------------------------------------------------------------- datos
+def search_deals(code, since):
+    out, off = [], 0
+    while True:
+        r = g3(f"/deals?filters[search]={urllib.parse.quote(code)}&filters[created_after]={since:%Y-%m-%d}&orders[id]=ASC&limit=100&offset={off}")
+        for d in r["deals"]:
+            suf = (d.get("title") or "").split("|")[-1].strip().upper()
+            if suf == code:
+                out.append(d)
+        off += 100
+        if off >= int(r["meta"]["total"]):
+            return out
+
+
+def deal_detail(d):
+    notes = g3(f"/deals/{d['id']}/notes?limit=100").get("notes", [])
+    acts = g3(f"/deals/{d['id']}/dealActivities?limit=100").get("dealActivities", [])
+    return notes, acts
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--now")
+    a = ap.parse_args()
+    if not API_KEY:
+        sys.exit("Falta ACTIVECAMPAIGN_API_KEY")
+    os.makedirs(a.out, exist_ok=True)
+    now = dt.datetime.fromisoformat(a.now).replace(tzinfo=TZ) if a.now else dt.datetime.now(TZ)
+    back = 3 if now.weekday() == 0 else 1  # lunes cubre viernes-domingo
+    start = now - dt.timedelta(days=back)
+    hist_from = (now - dt.timedelta(days=36)).date()
+    recent_from = now - dt.timedelta(days=14)
+
+    users = {u["id"]: (u["firstName"] + " " + u["lastName"]).replace("  ", " ").strip() for u in g3("/users?limit=100")["users"]}
+    groups, stages = {}, {}
+
+    def gname(gid):
+        if gid and gid not in groups:
+            try:
+                groups[gid] = g3(f"/dealGroups/{gid}")["dealGroup"]["title"]
+            except Exception:
+                groups[gid] = gid
+        return groups.get(gid, "")
+
+    def sname(sid):
+        if sid and sid not in stages:
+            try:
+                stages[sid] = g3(f"/dealStages/{sid}")["dealStage"]["title"]
+            except Exception:
+                stages[sid] = sid
+        return stages.get(sid, "")
+
+    contacts = {}
+
+    def contact(cid):
+        if cid and cid not in contacts:
+            try:
+                c = g3(f"/contacts/{cid}")["contact"]
+                contacts[cid] = dict(name=((c.get("firstName") or "") + " " + (c.get("lastName") or "")).strip(), email=c.get("email") or "", phone=c.get("phone") or "")
+            except Exception:
+                contacts[cid] = dict(name="", email="", phone="")
+        return contacts.get(cid, dict(name="", email="", phone=""))
+
+    report = {"now": now.isoformat(), "start": start.isoformat(), "programs": {}}
+
+    for key, P in PROGRAMS.items():
+        deals = {}
+        for code in P["codes"]:
+            for d in search_deals(code, hist_from):
+                if d.get("group") in P["groups"]:
+                    deals[d["id"]] = d
+        deals = list(deals.values())
+        daily = collections.Counter(p(d["cdate"]).astimezone(TZ).date().isoformat() for d in deals)
+        recent = [d for d in deals if p(d["cdate"]) >= recent_from]
+        det = pmap(deal_detail, recent)
+        items = []
+        for d, (notes, acts) in zip(recent, det):
+            notes = sorted(notes, key=lambda n: n["cdate"])
+            acts = sorted(acts, key=lambda x: x["cdate"])
+            ev = [n for n in notes if n["note"].startswith("Evaluación de Lead")]
+            ag = [n for n in notes if n["note"].startswith("Agente seguimiento") and "Resumen:" in n["note"]]
+            evs = max([int(m.group(1)) for n in ev for m in [re.search(r"Score: (\d+)", n["note"])] if m] or [0])
+            agc = [int(m.group(1)) for n in ag for m in [re.search(r"Calificación: (\d+) de 10", n["note"])] if m]
+            agt = clean(ag[-1]["note"]) if ag else ""
+            evt = clean(ev[-1]["note"]) if ev else ""
+            estado = field(agt, "Estado")
+            ctx = field(agt, "Resumen") or field(evt, "Rationale")
+            dijo = field(agt, "Lo que dijo")
+            qh = field(agt, "Qué hacer")
+            intent = max(evs, agc[-1] if agc else 0)
+            sig = bool(SIGNAL.search(" ".join([estado, ctx, dijo])))
+            hum = [x for x in acts if str(x["userid"]) not in AUTO and x["dataType"] in ("note", "task", "email", "connection_email", "d_stageid")]
+            last_h = max((p(x["cdate"]) for x in hum), default=None)
+            events = []
+            for x in acts:
+                if p(x["cdate"]) < start or p(d["cdate"]) >= start:
+                    continue
+                who = "Automatización" if str(x["userid"]) in AUTO else users.get(str(x["userid"]), str(x["userid"]))
+                if x["dataType"] == "d_stageid":
+                    events.append(f"{who} → {sname(x['dataAction'])}")
+                elif x["dataType"] == "d_groupid":
+                    events.append(f"pasó al embudo {gname(x['dataAction'])}")
+                elif x["dataType"] == "status":
+                    events.append("Ganado/inscrito" if x["dataAction"] == "1" else "Marcado perdido" if x["dataAction"] == "2" else "Reabierto")
+            for n in notes:
+                if p(n["cdate"]) >= start and p(d["cdate"]) < start:
+                    if n["note"].startswith("Agente seguimiento") and "Resumen:" in n["note"]:
+                        events.append(f"Agente IA: {field(clean(n['note']), 'Estado') or 'conversación'} ({field(clean(n['note']), 'Calificación')})")
+                    elif n["note"].startswith("Evaluación de Lead"):
+                        events.append("Nueva evaluación de IA")
+                    elif str(n["userid"]) not in AUTO and not n["note"].startswith("[Chatbot]"):
+                        events.append(f"Nota de {users.get(str(n['userid']), n['userid'])}: {one(n['note'])[:120]}")
+            items.append(dict(id=d["id"], title=d["title"], code=d["title"].split("|")[-1].strip().upper(), contact=d.get("contact"),
+                              group=gname(d.get("group")), stage=sname(d.get("stage")), status=d.get("status"), cdate=d["cdate"],
+                              new=p(d["cdate"]) >= start, intent=intent, signal=sig, estado=estado, ctx=ctx, dijo=dijo, qh=qh,
+                              human=bool(hum), last_h=last_h.isoformat() if last_h else "", events=events))
+        hi = [i for i in items if (i["intent"] >= 7 or i["signal"]) and i["status"] != "2"]
+        new_hi = sorted([i for i in hi if i["new"]], key=lambda i: (-i["intent"], i["cdate"]))
+        chg = sorted([i for i in hi if not i["new"] and i["events"]], key=lambda i: -i["intent"])
+        alerts = sorted([i for i in hi if not i["human"] and i["status"] == "0" and (now - p(i["cdate"])) > dt.timedelta(hours=48)
+                         and "Inscrito" not in i["stage"] and "Perdido" not in i["stage"]], key=lambda i: (-i["intent"], i["cdate"]))
+        for i in new_hi[:30] + chg[:30] + alerts[:15]:
+            i.update(contact(i["contact"]))
+        report["programs"][key] = dict(name=P["name"], daily=daily, new_total=sum(1 for i in items if i["new"]), new_hi=new_hi, chg=chg, alerts=alerts,
+                                       in_lq=sum(1 for i in items if i["new"] and i["group"] == "Lead Qualification Pipeline"))
+
+    # --- CIAAE (contactos de Meta, sin tratos)
+    cts, off = [], 0
+    while True:
+        r = g3(f"/contacts?tagid={CIAAE_TAG}&orders[cdate]=DESC&limit=100&offset={off}")
+        batch = r["contacts"]
+        cts += batch
+        off += 100
+        if not batch or off >= int(r["meta"]["total"]) or p(batch[-1]["cdate"]).date() < hist_from:
+            break
+    daily = collections.Counter(p(c["cdate"]).astimezone(TZ).date().isoformat() for c in cts if p(c["cdate"]).date() >= hist_from)
+    rec = [c for c in cts if p(c["cdate"]) >= recent_from]
+
+    def cview(c):
+        try:
+            return v1("contact_view", id=c["id"])
+        except Exception:
+            return {}
+    views = pmap(cview, rec, 4)
+    citems = []
+    for c, v in zip(rec, views):
+        acts = v.get("actions") or []
+        t0 = c["cdate"][:19].replace("T", " ")
+        A = [x for x in acts if (x.get("tstamp") or "") >= t0]
+        cl = lambda k: [x for x in A if x.get("type") == "click" and k in (x.get("text") or "").lower()]
+        wa, bit = cl("whatsapp"), cl("bit.ly")
+        web = [x for x in A if x.get("type") == "click" and "galileo.edu" in (x.get("text") or "").lower()]
+        form = [x for x in A if x.get("type") == "tracking" and "gracias-certificacion" in (x.get("text") or "")]
+        pg = [x for x in A if x.get("type") == "tracking" and "certificacion-inteligencia" in (x.get("text") or "") and "gracias" not in (x.get("text") or "")]
+        op = {x.get("text") for x in A if x.get("type") == "open"}
+        fl = v.get("fields") or {}
+        fv = {f.get("title"): f.get("val") for f in (fl.values() if isinstance(fl, dict) else fl) if isinstance(f, dict)}
+        nodisp = "No tengo" in (fv.get("Disponibilidad de horario / Modalidad") or "")
+        sc = max(0, min(10, 4 * bool(form) + 4 * bool(wa) + 3 * bool(bit) + 2 * bool(web) + 2 * bool(pg) + (1 if len(pg) >= 3 else 0) + (1 if op else 0) + (1 if len(op) >= 2 else 0) - (3 if nodisp else 0)))
+        why = [w for w, ok in [("llenó el formulario web", form), ("clic en WhatsApp", wa), ("clic en enlace de información", bit), ("clic al sitio", web), (f"visitó la página ({len(pg)})", pg), (f"abrió {len(op)} correo(s)", op)] if ok]
+        since = start.strftime("%Y-%m-%d %H:%M:%S")
+        newact = [x for x in A if (x.get("tstamp") or "") >= since and x.get("type") in ("click", "tracking")]
+        citems.append(dict(id=c["id"], name=((c.get("firstName") or "") + " " + (c.get("lastName") or "")).strip(), email=c.get("email", ""), phone=c.get("phone", ""),
+                           cdate=c["cdate"], new=p(c["cdate"]) >= start, intent=sc, why=why, nodisp=nodisp, events=[one(x.get("text", ""))[:100] for x in newact][:3],
+                           docente=fv.get("¿Se dedica a la docencia?", "")))
+    hi = [i for i in citems if i["intent"] >= 7 or any("WhatsApp" in w or "formulario" in w for w in i["why"])]
+    report["programs"]["CIAAE"] = dict(name="CIAAE · IVN Certificación en IA Aplicada a la Educación", daily=daily, new_total=sum(1 for i in citems if i["new"]),
+                                       new_hi=sorted([i for i in hi if i["new"]], key=lambda i: -i["intent"]),
+                                       chg=sorted([i for i in hi if not i["new"] and i["events"]], key=lambda i: -i["intent"]), alerts=[], in_lq=0, ciaae=True)
+
+    # --- estadística y anomalías
+    stats = {}
+    for key, P in report["programs"].items():
+        d = P["daily"]
+        days = [(now.date() - dt.timedelta(days=k)) for k in range(1, back + 1)][::-1]  # días completos cubiertos
+        hist = [d.get((now.date() - dt.timedelta(days=k)).isoformat(), 0) for k in range(back + 1, back + 29)]
+        mu = statistics.mean(hist) if hist else 0
+        sd = statistics.pstdev(hist) if hist else 0
+        last7 = [d.get((now.date() - dt.timedelta(days=k)).isoformat(), 0) for k in range(back + 1, back + 8)]
+        m7 = statistics.mean(last7) if last7 else 0
+        rows = []
+        for day in days:
+            n = d.get(day.isoformat(), 0)
+            same = [d.get((day - dt.timedelta(weeks=w)).isoformat(), 0) for w in range(1, 5)]
+            flag = ""
+            if mu >= 3 and n == 0:
+                flag = "ALERTA: cero entradas (¿falla de integración o pauta detenida?)"
+            elif sd and n > mu + 2 * sd and n >= 1.5 * max(m7, 1):
+                flag = "Pico inusual (muy por encima de lo normal)"
+            elif mu >= 5 and sd and n < mu - 2 * sd:
+                flag = "Caída inusual (muy por debajo de lo normal)"
+            elif m7 >= 5 and n >= 1.8 * m7:
+                flag = "Subida fuerte vs. la última semana"
+            elif m7 >= 5 and n <= 0.5 * m7:
+                flag = "Bajada fuerte vs. la última semana"
+            rows.append(dict(day=day.isoformat(), n=n, mean28=round(mu, 1), mean7=round(m7, 1), same_wd=round(statistics.mean(same), 1), flag=flag))
+        spark = [(now.date() - dt.timedelta(days=k)).isoformat() for k in range(14, 0, -1)]
+        stats[key] = dict(rows=rows, today=d.get(now.date().isoformat(), 0), last14=[(x[5:], d.get(x, 0)) for x in spark])
+    report["stats"] = stats
+    json.dump(report, open(os.path.join(a.out, "datos.json"), "w"), ensure_ascii=False, default=str)
+    open(os.path.join(a.out, "reporte.html"), "w").write(render(report, now, start, back))
+    open(os.path.join(a.out, "reporte.txt"), "w").write(render_txt(report, now, start))
+    print("OK", {k: (v["new_total"], len(v["new_hi"]), len(v["chg"]), len(v["alerts"])) for k, v in report["programs"].items()})
+
+
+# ---------------------------------------------------------------- formato
+MES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+DIA = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+
+
+def fdate(x):
+    d = x if isinstance(x, (dt.date, dt.datetime)) else dt.date.fromisoformat(str(x)[:10])
+    return f"{DIA[d.weekday()]} {d.day} {MES[d.month - 1]}"
+
+
+def e(s):
+    return html.escape(str(s or ""))
+
+
+def wa(phone):
+    n = re.sub(r"\D", "", phone or "")
+    if len(n) == 8:
+        n = "502" + n
+    return f'<a href="https://wa.me/{n}">{e(phone)}</a>' if n else "—"
+
+
+TH = 'style="background:#1F4E78;color:#fff;padding:5px 6px;text-align:left;font-size:12px"'
+TD = 'style="border-bottom:1px solid #ddd;padding:5px 6px;font-size:12px;vertical-align:top"'
+
+
+def table(head, rows):
+    h = "".join(f"<th {TH}>{x}</th>" for x in head)
+    b = "".join("<tr>" + "".join(f"<td {TD}>{c}</td>" for c in r) + "</tr>" for r in rows)
+    return f'<table cellspacing="0" style="border-collapse:collapse;width:100%;margin:4px 0 12px">{"<tr>" + h + "</tr>"}{b}</table>'
+
+
+def deal_rows(lst, mode, ciaae=False, cap=25):
+    rows = []
+    for i in lst[:cap]:
+        link = f'<a href="{APP}/{"contacts" if ciaae else "deals"}/{i["id"]}">#{i["id"]}</a>'
+        name = e(i.get("name") or (i.get("title") or "").split("|")[0])
+        if ciaae:
+            ctx = "; ".join(i["why"]) + (" · <b>sin disponibilidad de horario</b>" if i.get("nodisp") else "")
+            if mode == "chg":
+                ctx = "Nuevo: " + e("; ".join(i["events"]))
+            rows.append([link, name, wa(i.get("phone")), f"<b>{i['intent']}</b>", ctx])
+            continue
+        ctx = e(i["dijo"] and f'"{i["dijo"][:140]}"' or i["ctx"][:200])
+        if mode == "chg":
+            ctx = "<b>" + e(" · ".join(i["events"][:4])) + "</b>" + (f"<br>{ctx}" if ctx else "")
+        if mode == "alert":
+            ctx = f"Sin gestión de asesor desde que entró ({fdate(i['cdate'])})." + (f"<br>{ctx}" if ctx else "")
+        rows.append([link, name, wa(i.get("phone")), e(i["code"]), e(i["stage"] or i["group"]), f"<b>{i['intent'] or '—'}</b>" + (" ★" if i["signal"] else ""), ctx])
+    more = f'<p style="font-size:12px;color:#666">… y {len(lst) - cap} más.</p>' if len(lst) > cap else ""
+    return rows, more
+
+
+def render(R, now, start, back):
+    o = [f'<div style="font-family:Arial,sans-serif;color:#222;max-width:1000px">',
+         f'<h2 style="color:#1F4E78;margin-bottom:2px">Tratos de Mayor interés</h2>',
+         f'<p style="margin-top:0;color:#555">{fdate(now)} {now.year} · cubre desde {fdate(start)} {start:%H:%M} · TDS, CIAAE, ESEC Pregrados 2026 y FABIQ</p>']
+    # resumen estadístico
+    o.append('<h3 style="color:#1F4E78">1. Entradas del día y anomalías</h3>')
+    rows, alerts = [], []
+    for k in ("TDS", "CIAAE", "ESEC", "FABIQ"):
+        P, S = R["programs"][k], R["stats"][k]
+        for r in S["rows"]:
+            col = "#C00000" if r["flag"].startswith(("ALERTA", "Caída", "Bajada")) else "#006100" if r["flag"] else "#222"
+            rows.append([e(P["name"]), fdate(r["day"]), f"<b>{r['n']}</b>", r["mean7"], r["same_wd"], r["mean28"], f'<span style="color:{col}">{e(r["flag"]) or "Normal"}</span>'])
+            if r["flag"]:
+                alerts.append(f"{P['name']} ({fdate(r['day'])}): {r['flag']} — {r['n']} vs. promedio 7 días {r['mean7']}")
+    o.append(table(["Programa", "Día", "Entraron", "Prom. 7 días", "Mismo día sem. ant. (prom. 4)", "Prom. 28 días", "Comportamiento"], rows))
+    o.append('<p style="font-size:12px;color:#555">Hoy, hasta la hora del reporte: ' + " · ".join(f"{R['programs'][k]['name'].split(' ·')[0]} {R['stats'][k]['today']}" for k in ("TDS", "CIAAE", "ESEC", "FABIQ")) + "</p>")
+    o.append('<p style="font-size:12px;color:#555">Últimos 14 días: ' + "<br>".join(f"<b>{R['programs'][k]['name'].split(' ·')[0]}</b>: " + " ".join(f"{d}={n}" for d, n in R["stats"][k]["last14"]) for k in ("TDS", "CIAAE", "ESEC", "FABIQ")) + "</p>")
+    if alerts:
+        o.insert(3, '<div style="background:#FFF2CC;border-left:4px solid #BF8F00;padding:8px 10px;margin:8px 0;font-size:13px"><b>Atención:</b><br>' + "<br>".join(e(x) for x in alerts) + "</div>")
+    # por programa
+    n = 2
+    for k in ("TDS", "CIAAE", "ESEC", "FABIQ"):
+        P = R["programs"][k]
+        ci = P.get("ciaae", False)
+        o.append(f'<h3 style="color:#1F4E78;border-top:2px solid #1F4E78;padding-top:8px">{n}. {e(P["name"])}</h3>')
+        n += 1
+        o.append(f'<p style="font-size:13px">Entraron <b>{P["new_total"]}</b> en el período; <b>{len(P["new_hi"])}</b> con mayor interés.'
+                 + (f' {P["in_lq"]} de los nuevos siguen en Lead Qualification (llegan al asesor en unos días).' if P["in_lq"] else "")
+                 + (f' <span style="color:#C00000"><b>{len(P["alerts"])}</b> de mayor interés llevan más de 48 h sin gestión de asesor.</span>' if P["alerts"] else "") + "</p>")
+        head = ["Trato" if not ci else "Contacto", "Nombre", "Teléfono / WhatsApp"] + ([] if ci else ["Carrera", "Etapa"]) + ["Intención", "Contexto"]
+        for title, lst, mode in (("Nuevos de mayor interés", P["new_hi"], "new"), ("Cambios en tratos de mayor interés anteriores", P["chg"], "chg"), ("Alertas: mayor interés sin gestión (+48 h)", P["alerts"], "alert")):
+            if mode == "alert" and ci:
+                continue
+            o.append(f'<p style="margin:6px 0 2px;font-weight:bold;font-size:13px">{title} ({len(lst)})</p>')
+            if lst:
+                rows, more = deal_rows(lst, mode, ci, 15 if mode == "alert" else 25)
+                o.append(table(head, rows) + more)
+            else:
+                o.append('<p style="font-size:12px;color:#777;margin:0 0 8px">Ninguno.</p>')
+    o.append('<p style="font-size:11px;color:#777;border-top:1px solid #ddd;padding-top:6px">Mayor interés = intención 7+ en la Evaluación de Lead o el Agente de seguimiento, o una señal clara (pidió link/pasos, ya pagó, listo para inscribirse) ★. '
+             'En CIAAE (sin tratos) se mide con la actividad: formulario web, clic en WhatsApp, visitas y aperturas. "Gestión" = nota, correo, tarea o cambio de etapa hecho por una persona. '
+             'Anomalías: se compara cada día con el promedio de los 7 y 28 días anteriores y con el mismo día de las 4 semanas previas. Reporte automático de solo lectura sobre ActiveCampaign.</p></div>')
+    return "\n".join(o)
+
+
+def render_txt(R, now, start):
+    o = [f"Tratos de Mayor interés — {fdate(now)} {now.year} (desde {fdate(start)} {start:%H:%M})", ""]
+    for k in ("TDS", "CIAAE", "ESEC", "FABIQ"):
+        P, S = R["programs"][k], R["stats"][k]
+        o.append(f"{P['name']}: entraron {P['new_total']}, mayor interés {len(P['new_hi'])}, cambios {len(P['chg'])}, alertas {len(P['alerts'])}")
+        for r in S["rows"]:
+            o.append(f"  {r['day']}: {r['n']} (prom. 7 días {r['mean7']}) {r['flag']}")
+    return "\n".join(o)
+
+
+if __name__ == "__main__":
+    main()
