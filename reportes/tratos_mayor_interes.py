@@ -3,7 +3,7 @@
 
 Uso:  python3 reportes/tratos_mayor_interes.py --out DIR [--now 2026-12-04T07:40]
 Requiere la variable de entorno ACTIVECAMPAIGN_API_KEY.
-Genera en DIR: correo.html (cuerpo del correo), reporte_completo.html (adjunto), reporte.txt (versión texto) y datos.json.
+Genera en DIR: correo.html (cuerpo del correo), un PDF por facultad (adjuntos), reporte_completo.html, reporte.txt (versión texto) y datos.json.
 Solo lee datos de ActiveCampaign; no modifica nada.
 """
 import argparse, collections, concurrent.futures as cf, datetime as dt, html, json, os, re, statistics, sys, time, urllib.parse, urllib.request
@@ -293,14 +293,19 @@ def main():
         if len(body.encode()) < 95000:
             break
     open(os.path.join(a.out, "reporte_completo.html"), "w").write(body)
-    # Cuerpo corto para el correo (el reporte completo va como adjunto).
-    open(os.path.join(a.out, "correo.html"), "w").write(render(report, now, start, back, (5, 5, 5), short=True))
+    # Un PDF por facultad con todas las filas, y un cuerpo de correo corto con estilos en línea.
+    pdfs = []
+    for fac, title, keys in FACULTIES:
+        hp = os.path.join(a.out, f"{fac}.html")
+        open(hp, "w").write(render(report, now, start, back, (999, 999, 999), keys=keys, title=title, pdf=True))
+        pdfs.append(html_to_pdf(hp, os.path.join(a.out, f"Tratos_mayor_interes_{fac}_{now:%Y-%m-%d}.pdf")))
+    open(os.path.join(a.out, "correo.html"), "w").write(render_body(report, now, start, [os.path.basename(x) for x in pdfs]))
     open(os.path.join(a.out, "reporte.txt"), "w").write(render_txt(report, now, start))
     print("OK", {k: (v["new_total"], len(v["new_hi"]), len(v["chg"]), len(v["alerts"])) for k, v in report["programs"].items()})
     if a.send:
         import enviar_resend
         mid = enviar_resend.send(a.subject, open(os.path.join(a.out, "correo.html")).read(), open(os.path.join(a.out, "reporte.txt")).read(),
-                                 [os.path.join(a.out, "reporte_completo.html")], idempotency_key=f"tmi-{now:%Y-%m-%d}-{a.subject}")
+                                 pdfs, idempotency_key=f"tmi-{now:%Y-%m-%d}-{a.subject}")
         print("ENVIADO", mid)
 
 
@@ -331,10 +336,70 @@ CSS = ("<style>table{border-collapse:collapse;width:100%}th{background:#1F4E78;c
        "td{font-size:12px;border-bottom:1px solid #ddd;padding:4px;vertical-align:top}h3{color:#1F4E78}</style>")
 
 
+CSS_PDF = ("<style>@page{size:A4 landscape;margin:10mm}body{margin:0}table{border-collapse:collapse;width:100%}"
+           "thead{display:table-header-group}tr{page-break-inside:avoid}th{background:#1F4E78;color:#fff;text-align:left;font-size:10px;padding:3px;"
+           "-webkit-print-color-adjust:exact;print-color-adjust:exact}td{font-size:10px;border-bottom:1px solid #ddd;padding:3px;vertical-align:top}"
+           "h2{font-size:18px}h3{color:#1F4E78;font-size:14px}p{font-size:11px}a{color:#1F4E78}"
+           "div{-webkit-print-color-adjust:exact;print-color-adjust:exact}</style>")
+ALL_KEYS = ("TDS", "CIAAE", "ESEC", "FABIQ")
+FACULTIES = (("IVN", "IVN · TDS y CIAAE", ("TDS", "CIAAE")), ("ESEC", "ESEC Pregrados 2026", ("ESEC",)), ("FABIQ", "FABIQ", ("FABIQ",)))
+
+
 def table(head, rows):
     h = "".join(f"<th>{x}</th>" for x in head)
     b = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
-    return f"<table><tr>{h}</tr>{b}</table><br>"
+    return f"<table><thead><tr>{h}</tr></thead><tbody>{b}</tbody></table><br>"
+
+
+def html_to_pdf(html_path, pdf_path):
+    """Convierte HTML a PDF con el Chromium del entorno."""
+    import shutil, subprocess
+    for b in (os.environ.get("CHROME_BIN"), "/opt/pw-browsers/chromium", shutil.which("chromium"), shutil.which("google-chrome"), shutil.which("chromium-browser")):
+        if b and os.path.exists(b):
+            subprocess.run([b, "--headless", "--no-sandbox", "--disable-gpu", "--no-pdf-header-footer", f"--print-to-pdf={pdf_path}",
+                            "file://" + os.path.abspath(html_path)], check=True, capture_output=True, timeout=180)
+            if os.path.exists(pdf_path) and os.path.getsize(pdf_path) > 1000:
+                return pdf_path
+    raise RuntimeError("No se encontró Chromium para generar el PDF")
+
+
+TDI = 'style="font-family:Arial,sans-serif;font-size:13px;padding:6px 8px;border-bottom:1px solid #dddddd"'
+THI = 'style="font-family:Arial,sans-serif;font-size:13px;padding:6px 8px;background-color:#1F4E78;color:#ffffff;text-align:left"'
+
+
+def render_body(R, now, start, pdf_names):
+    """Cuerpo del correo con estilos en línea (Gmail ignora los bloques <style>)."""
+    o = ['<div style="font-family:Arial,sans-serif;color:#222222;font-size:14px">',
+         '<p style="font-size:20px;font-weight:bold;color:#1F4E78;margin:0">Tratos de Mayor interés</p>',
+         f'<p style="color:#555555;margin:2px 0 12px">{fdate(now)} {now.year} · cubre desde {fdate(start)} {start:%H:%M}</p>']
+    al = []
+    for k in ALL_KEYS:
+        for r in R["stats"][k]["rows"]:
+            if r["flag"]:
+                al.append(f"{R['programs'][k]['name'].split(' ·')[0]} ({fdate(r['day'])}): {r['flag']} — {r['n']} vs. promedio 7 días {r['mean7']}")
+    if al:
+        o.append('<table cellpadding="0" cellspacing="0" width="100%"><tr><td style="background-color:#FFF2CC;border-left:4px solid #BF8F00;padding:8px 10px;font-family:Arial,sans-serif;font-size:13px">'
+                 "<b>Atención:</b><br>" + "<br>".join(e(x) for x in al) + "</td></tr></table><br>")
+    h = ["Programa", "Entraron (día anterior)", "Prom. 7 días", "Comportamiento", "Mayor interés", "Cambios", "Alertas +48 h"]
+    rows = []
+    for k in ALL_KEYS:
+        P, S = R["programs"][k], R["stats"][k]
+        last = S["rows"][-1] if S["rows"] else {"n": 0, "mean7": 0, "flag": ""}
+        col = "#C00000" if last["flag"].startswith(("ALERTA", "Caída", "Bajada")) else "#006100" if last["flag"] else "#222222"
+        rows.append([f"<b>{e(P['name'].split(' ·')[0])}</b>", f"<b>{last['n']}</b>", last["mean7"], f'<span style="color:{col}">{e(last["flag"]) or "Normal"}</span>',
+                     len(P["new_hi"]), len(P["chg"]), "—" if P.get("ciaae") else (f'<span style="color:#C00000"><b>{len(P["alerts"])}</b></span>' if P["alerts"] else "0")])
+    o.append('<table cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse"><tr>' + "".join(f"<th {THI}>{x}</th>" for x in h) + "</tr>"
+             + "".join("<tr>" + "".join(f"<td {TDI}>{c}</td>" for c in r) + "</tr>" for r in rows) + "</table>")
+    tops = []
+    for k in ALL_KEYS:
+        for i in R["programs"][k]["new_hi"][:3]:
+            nm = i.get("name") or (i.get("title") or "").split("|")[0]
+            tops.append(f"<li><b>{e(R['programs'][k]['name'].split(' ·')[0])}</b> · {e(nm)} · intención {i['intent']} · {wa(i.get('phone'))}</li>")
+    if tops:
+        o.append('<p style="margin:14px 0 4px"><b>Primeros de mayor interés por programa:</b></p><ul style="margin-top:0">' + "".join(tops) + "</ul>")
+    o.append('<p style="margin-top:14px">El detalle completo va en los PDF adjuntos, uno por facultad: <b>' + ", ".join(e(x) for x in pdf_names) + "</b>.</p>")
+    o.append('<p style="font-size:11px;color:#777777">Reporte automático de solo lectura sobre ActiveCampaign.</p></div>')
+    return "\n".join(o)
 
 
 def deal_rows(lst, mode, ciaae=False, cap=25, short=False):
@@ -348,7 +413,7 @@ def deal_rows(lst, mode, ciaae=False, cap=25, short=False):
                 ctx = "Nuevo: " + e("; ".join(i["events"]))
             rows.append([link, name, wa(i.get("phone")), f"<b>{i['intent']}</b>", ctx])
             continue
-        ctx = e(i["dijo"] and f'"{i["dijo"][:120]}"' or i["ctx"][:(90 if short else 150)])
+        ctx = e(i["dijo"] and f'"{i["dijo"][:(250 if cap >= 999 else 120)]}"' or i["ctx"][:(90 if short else 300 if cap >= 999 else 150)])
         if mode == "chg":
             ctx = "<b>" + e(" · ".join(i["events"][-2:] if short else i["events"][:4])) + "</b>" + ("" if short else (f"<br>{ctx}" if ctx else ""))
         if mode == "new" and not i.get("new") and i.get("cdate"):
@@ -360,14 +425,15 @@ def deal_rows(lst, mode, ciaae=False, cap=25, short=False):
     return rows, more
 
 
-def render(R, now, start, back, caps=(25, 15, 10), short=False):
-    o = [CSS, f'<div style="font-family:Arial,sans-serif;color:#222;max-width:1000px">',
-         f'<h2 style="color:#1F4E78;margin-bottom:2px">Tratos de Mayor interés</h2>',
-         f'<p style="margin-top:0;color:#555">{fdate(now)} {now.year} · cubre desde {fdate(start)} {start:%H:%M} · TDS, CIAAE, ESEC Pregrados 2026 y FABIQ</p>']
+def render(R, now, start, back, caps=(25, 15, 10), short=False, keys=None, title="TDS, CIAAE, ESEC Pregrados 2026 y FABIQ", pdf=False):
+    keys = keys or ALL_KEYS
+    o = [CSS_PDF if pdf else CSS, f'<div style="font-family:Arial,sans-serif;color:#222{"" if pdf else ";max-width:1000px"}">',
+         f'<h2 style="color:#1F4E78;margin-bottom:2px">Tratos de Mayor interés{" · " + e(title) if pdf else ""}</h2>',
+         f'<p style="margin-top:0;color:#555">{fdate(now)} {now.year} · cubre desde {fdate(start)} {start:%H:%M}{"" if pdf else " · " + e(title)}</p>']
     # resumen estadístico
     o.append('<h3>1. Entradas del día y anomalías</h3>')
     rows, alerts = [], []
-    for k in ("TDS", "CIAAE", "ESEC", "FABIQ"):
+    for k in keys:
         P, S = R["programs"][k], R["stats"][k]
         for r in S["rows"]:
             col = "#C00000" if r["flag"].startswith(("ALERTA", "Caída", "Bajada")) else "#006100" if r["flag"] else "#222"
@@ -375,19 +441,19 @@ def render(R, now, start, back, caps=(25, 15, 10), short=False):
             if r["flag"]:
                 alerts.append(f"{P['name']} ({fdate(r['day'])}): {r['flag']} — {r['n']} vs. promedio 7 días {r['mean7']}")
     o.append(table(["Programa", "Día", "Entraron", "Prom. 7 días", "Mismo día sem. ant. (prom. 4)", "Prom. 28 días", "Comportamiento"], rows))
-    o.append('<p style="font-size:12px;color:#555">Hoy, hasta la hora del reporte: ' + " · ".join(f"{R['programs'][k]['name'].split(' ·')[0]} {R['stats'][k]['today']}" for k in ("TDS", "CIAAE", "ESEC", "FABIQ")) + "</p>")
+    o.append('<p style="font-size:12px;color:#555">Hoy, hasta la hora del reporte: ' + " · ".join(f"{R['programs'][k]['name'].split(' ·')[0]} {R['stats'][k]['today']}" for k in keys) + "</p>")
     if short:
         o.append('<p style="font-size:12px;color:#555"><b>El detalle completo (todas las filas y últimos 14 días) está en el archivo adjunto reporte_completo.html.</b></p>')
     if not short:
-        o.append('<p style="font-size:12px;color:#555">Últimos 14 días: ' + "<br>".join(f"<b>{R['programs'][k]['name'].split(' ·')[0]}</b>: " + " ".join(f"{d}={n}" for d, n in R["stats"][k]["last14"]) for k in ("TDS", "CIAAE", "ESEC", "FABIQ")) + "</p>")
+        o.append('<p style="font-size:12px;color:#555">Últimos 14 días: ' + "<br>".join(f"<b>{R['programs'][k]['name'].split(' ·')[0]}</b>: " + " ".join(f"{d}={n}" for d, n in R["stats"][k]["last14"]) for k in keys) + "</p>")
     if alerts:
         o.insert(4, '<div style="background:#FFF2CC;border-left:4px solid #BF8F00;padding:8px 10px;margin:8px 0;font-size:13px"><b>Atención:</b><br>' + "<br>".join(e(x) for x in alerts) + "</div>")
     # por programa
     n = 2
-    for k in ("TDS", "CIAAE", "ESEC", "FABIQ"):
+    for k in keys:
         P = R["programs"][k]
         ci = P.get("ciaae", False)
-        o.append(f'<h3 style="border-top:2px solid #1F4E78;padding-top:8px">{n}. {e(P["name"])}</h3>')
+        o.append(f'<h3 style="border-top:2px solid #1F4E78;padding-top:8px{";page-break-before:always" if pdf and n > 2 else ""}">{n}. {e(P["name"])}</h3>')
         n += 1
         o.append(f'<p style="font-size:13px">Entraron <b>{P["new_total"]}</b> en el período; <b>{len(P["new_hi"])}</b> con mayor interés.'
                  + (f' {P["in_lq"]} de los nuevos siguen en Lead Qualification (llegan al asesor en unos días).' if P["in_lq"] else "")

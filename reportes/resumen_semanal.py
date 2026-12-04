@@ -3,7 +3,7 @@
 
 Uso:  python3 reportes/resumen_semanal.py --out DIR [--now 2026-12-07T07:20]
 Cubre la semana anterior completa (lunes a domingo) y la compara con las semanas previas.
-Genera en DIR: correo.html (cuerpo del correo), resumen.txt y datos.json. Solo lee ActiveCampaign.
+Genera en DIR: correo.html (cuerpo del correo), Resumen_semanal_<fecha>.pdf (adjunto), resumen.txt y datos.json. Solo lee ActiveCampaign.
 """
 import argparse, collections, datetime as dt, json, os, statistics, sys
 
@@ -187,24 +187,21 @@ def main():
                                   days=[((ws + dt.timedelta(days=i)).date().isoformat(), daily.get((ws + dt.timedelta(days=i)).date().isoformat(), 0)) for i in range(7)],
                                   week_total=len(wk), wa=wa, form=form, opened=opened, ciaae=True)
     json.dump(R, open(os.path.join(a.out, "datos.json"), "w"), ensure_ascii=False, default=str)
-    open(os.path.join(a.out, "correo.html"), "w").write(render(R, ws, we))
+    hp = os.path.join(a.out, "semanal.html")
+    open(hp, "w").write(render(R, ws, we, pdf=True))
+    pdf = T.html_to_pdf(hp, os.path.join(a.out, f"Resumen_semanal_{ws:%Y-%m-%d}.pdf"))
+    open(os.path.join(a.out, "correo.html"), "w").write(render_body(R, ws, we, os.path.basename(pdf)))
     open(os.path.join(a.out, "resumen.txt"), "w").write(render_txt(R, ws, we))
     print("OK", {k: v["week_total"] for k, v in R["programs"].items()})
     if a.send:
         import enviar_resend
         mid = enviar_resend.send(a.subject, open(os.path.join(a.out, "correo.html")).read(), open(os.path.join(a.out, "resumen.txt")).read(),
-                                 idempotency_key=f"sem-{ws:%Y-%m-%d}-{a.subject}")
+                                 [pdf], idempotency_key=f"sem-{ws:%Y-%m-%d}-{a.subject}")
         print("ENVIADO", mid)
 
 
-def render(R, ws, we):
-    e = T.e
-    last = we - dt.timedelta(days=1)
-    o = [T.CSS, '<div style="font-family:Arial,sans-serif;color:#222;max-width:1000px">',
-         '<h2 style="color:#1F4E78;margin-bottom:2px">Resumen semanal · Tratos de Mayor interés</h2>',
-         f'<p style="margin-top:0;color:#555">Semana del {T.fdate(ws)} al {T.fdate(last)} {last.year} · TDS, CIAAE, ESEC Pregrados 2026 y FABIQ</p>']
+def get_tips(R):
     order = ("TDS", "CIAAE", "ESEC", "FABIQ")
-    # hallazgos automáticos
     tips = []
     for k in order:
         P = R["programs"][k]
@@ -224,6 +221,43 @@ def render(R, ws, we):
                 tips.append(f"{nm}: {len(P['enrolled'])} inscripción(es) en la semana.")
             if not P["users"]:
                 tips.append(f"{nm}: ningún asesor registró gestiones en la semana.")
+    return tips
+
+
+def render_body(R, ws, we, pdf_name):
+    """Cuerpo del correo con estilos en línea (Gmail ignora los bloques <style>); el detalle va en el PDF."""
+    e = T.e
+    last = we - dt.timedelta(days=1)
+    o = ['<div style="font-family:Arial,sans-serif;color:#222222;font-size:14px">',
+         '<p style="font-size:20px;font-weight:bold;color:#1F4E78;margin:0">Resumen semanal · Tratos de Mayor interés</p>',
+         f'<p style="color:#555555;margin:2px 0 12px">Semana del {T.fdate(ws)} al {T.fdate(last)} {last.year}</p>']
+    tips = get_tips(R)
+    if tips:
+        o.append('<table cellpadding="0" cellspacing="0" width="100%"><tr><td style="background-color:#FFF2CC;border-left:4px solid #BF8F00;padding:8px 10px;font-family:Arial,sans-serif;font-size:13px">'
+                 "<b>Lo más importante:</b><br>" + "<br>".join("• " + e(t) for t in tips) + "</td></tr></table><br>")
+    h = ["Programa", "Leads de la semana", "Semana anterior", "Cambio", "Prom. 4 semanas", "Mayor interés", "Con gestión de asesor"]
+    rows = []
+    for k in ("TDS", "CIAAE", "ESEC", "FABIQ"):
+        P = R["programs"][k]
+        w = P["weeks"]
+        avg4 = statistics.mean(w[1:5])
+        rows.append([f"<b>{e(P['name'].split(' ·')[0])}</b>", f"<b>{w[0]}</b>", w[1], delta(w[0], w[1]), round(avg4, 1),
+                     "—" if P.get("ciaae") else f"{P['hi']} ({pct(P['hi'], P['week_total'])})", "—" if P.get("ciaae") else pct(P["touched"], P["week_total"])])
+    o.append('<table cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse"><tr>' + "".join(f"<th {T.THI}>{x}</th>" for x in h) + "</tr>"
+             + "".join("<tr>" + "".join(f"<td {T.TDI}>{c}</td>" for c in r) + "</tr>" for r in rows) + "</table>")
+    o.append(f'<p style="margin-top:14px">El detalle completo (calidad, velocidad de atención, etapas de cada embudo y trabajo por asesor) va en el PDF adjunto: <b>{e(pdf_name)}</b>.</p>')
+    o.append('<p style="font-size:11px;color:#777777">Reporte automático de solo lectura sobre ActiveCampaign.</p></div>')
+    return "\n".join(o)
+
+
+def render(R, ws, we, pdf=False):
+    e = T.e
+    last = we - dt.timedelta(days=1)
+    o = [T.CSS_PDF if pdf else T.CSS, f'<div style="font-family:Arial,sans-serif;color:#222{"" if pdf else ";max-width:1000px"}">',
+         '<h2 style="color:#1F4E78;margin-bottom:2px">Resumen semanal · Tratos de Mayor interés</h2>',
+         f'<p style="margin-top:0;color:#555">Semana del {T.fdate(ws)} al {T.fdate(last)} {last.year} · TDS, CIAAE, ESEC Pregrados 2026 y FABIQ</p>']
+    order = ("TDS", "CIAAE", "ESEC", "FABIQ")
+    tips = get_tips(R)
     if tips:
         o.append('<div style="background:#FFF2CC;border-left:4px solid #BF8F00;padding:8px 10px;margin:8px 0;font-size:13px"><b>Lo más importante:</b><br>' + "<br>".join("• " + e(t) for t in tips) + "</div>")
     # tabla resumen
