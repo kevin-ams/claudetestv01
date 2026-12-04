@@ -13,7 +13,8 @@ def send(subject, html, text, attachments=(), idempotency_key=None):
     payload = {"from": FROM, "to": TO, "subject": subject, "html": html, "text": text}
     if attachments:
         payload["attachments"] = [{"filename": os.path.basename(p), "content": base64.b64encode(open(p, "rb").read()).decode()} for p in attachments]
-    headers = {"Authorization": "Bearer " + os.environ.get("RESEND_API_KEY", "re_placeholder"), "Content-Type": "application/json"}
+    headers = {"Authorization": "Bearer " + os.environ.get("RESEND_API_KEY", "re_placeholder"), "Content-Type": "application/json",
+               "User-Agent": "reportes-marketing-ges/1.0"}  # sin User-Agent propio Cloudflare responde 403 (1010)
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
     req = urllib.request.Request("https://api.resend.com/emails", data=json.dumps(payload).encode(), headers=headers, method="POST")
