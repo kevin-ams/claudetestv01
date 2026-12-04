@@ -299,7 +299,7 @@ def main():
         hp = os.path.join(a.out, f"{fac}.html")
         open(hp, "w").write(render(report, now, start, back, (999, 999, 999), keys=keys, title=title, pdf=True))
         pdfs.append(html_to_pdf(hp, os.path.join(a.out, f"Tratos_mayor_interes_{fac}_{now:%Y-%m-%d}.pdf")))
-    open(os.path.join(a.out, "correo.html"), "w").write(render_body(report, now, start, [os.path.basename(x) for x in pdfs]))
+    open(os.path.join(a.out, "correo.html"), "w").write(render_body_full(report, now, start, back, [os.path.basename(x) for x in pdfs]))
     open(os.path.join(a.out, "reporte.txt"), "w").write(render_txt(report, now, start))
     print("OK", {k: (v["new_total"], len(v["new_hi"]), len(v["chg"]), len(v["alerts"])) for k, v in report["programs"].items()})
     if a.send:
@@ -365,6 +365,29 @@ def html_to_pdf(html_path, pdf_path):
 
 TDI = 'style="font-family:Arial,sans-serif;font-size:13px;padding:6px 8px;border-bottom:1px solid #dddddd"'
 THI = 'style="font-family:Arial,sans-serif;font-size:13px;padding:6px 8px;background-color:#1F4E78;color:#ffffff;text-align:left"'
+
+
+def inline_css(h):
+    """Pasa los estilos del bloque <style> a cada elemento: Gmail no aplica bien los bloques <style>."""
+    h = h.replace(CSS, "")
+    h = h.replace("<table>", '<table cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse;width:100%">')
+    h = h.replace("<th>", '<th style="font-family:Arial,sans-serif;font-size:12px;padding:4px 6px;background-color:#1F4E78;color:#ffffff;text-align:left">')
+    h = h.replace("<td>", '<td style="font-family:Arial,sans-serif;font-size:12px;padding:4px 6px;border-bottom:1px solid #dddddd;vertical-align:top">')
+    h = h.replace("<h3>", '<h3 style="color:#1F4E78">').replace('<h3 style="border-top', '<h3 style="color:#1F4E78;border-top')
+    h = h.replace("<thead>", "").replace("</thead>", "").replace("<tbody>", "").replace("</tbody>", "")
+    return h
+
+
+def render_body_full(R, now, start, back, pdf_names):
+    """Cuerpo completo (como antes: anomalías y las secciones de cada programa, 5 filas por sección) con estilos en línea."""
+    for caps in ((5, 5, 5), (4, 3, 3), (3, 2, 2)):  # Gmail recorta correos de más de ~102 KB
+        h = render(R, now, start, back, caps, short=True)
+        if len(inline_css(h).encode()) < 90000:
+            break
+    h = h.replace("El detalle completo (todas las filas y últimos 14 días) está en el archivo adjunto reporte_completo.html.",
+                  "El detalle completo (todas las filas y últimos 14 días) va en los PDF adjuntos, uno por facultad: " + ", ".join(e(x) for x in pdf_names) + ".")
+    h = h.replace("(ver adjunto)", "(ver PDF adjunto)")
+    return inline_css(h)
 
 
 def render_body(R, now, start, pdf_names):
