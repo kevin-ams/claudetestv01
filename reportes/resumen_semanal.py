@@ -53,6 +53,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--now")
+    ap.add_argument("--send", action="store_true", help="enviar el correo con Resend al terminar")
+    ap.add_argument("--subject", default="Resumen semanal · Tratos de Mayor interés")
     a = ap.parse_args()
     if not T.API_KEY:
         sys.exit("Falta ACTIVECAMPAIGN_API_KEY")
@@ -188,6 +190,11 @@ def main():
     open(os.path.join(a.out, "correo.html"), "w").write(render(R, ws, we))
     open(os.path.join(a.out, "resumen.txt"), "w").write(render_txt(R, ws, we))
     print("OK", {k: v["week_total"] for k, v in R["programs"].items()})
+    if a.send:
+        import enviar_resend
+        mid = enviar_resend.send(a.subject, open(os.path.join(a.out, "correo.html")).read(), open(os.path.join(a.out, "resumen.txt")).read(),
+                                 idempotency_key=f"sem-{ws:%Y-%m-%d}-{a.subject}")
+        print("ENVIADO", mid)
 
 
 def render(R, ws, we):

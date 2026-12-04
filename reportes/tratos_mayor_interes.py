@@ -103,6 +103,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--now")
+    ap.add_argument("--send", action="store_true", help="enviar el correo con Resend al terminar")
+    ap.add_argument("--subject", default="Tratos de Mayor interés")
     a = ap.parse_args()
     if not API_KEY:
         sys.exit("Falta ACTIVECAMPAIGN_API_KEY")
@@ -170,6 +172,9 @@ def main():
             dijo = field(agt, "Lo que dijo")
             qh = field(agt, "Qué hacer")
             intent = max(evs, agc[-1] if agc else 0)
+            hi_dates = [p(n["cdate"]) for n in ev for m in [re.search(r"Score: (\d+)", n["note"])] if m and int(m.group(1)) >= 7]
+            hi_dates += [p(n["cdate"]) for n in ag for m in [re.search(r"Calificación: (\d+) de 10", n["note"])] if m and int(m.group(1)) >= 7]
+            became = bool(hi_dates) and min(hi_dates) >= start  # alcanzó mayor interés dentro del período
             sig = bool(SIGNAL.search(" ".join([estado, ctx, dijo])))
             hum = [x for x in acts if str(x["userid"]) not in AUTO and x["dataType"] in ("note", "task", "email", "connection_email", "d_stageid")]
             last_h = max((p(x["cdate"]) for x in hum), default=None)
@@ -195,10 +200,12 @@ def main():
             items.append(dict(id=d["id"], title=d["title"], code=d["title"].split("|")[-1].strip().upper(), contact=d.get("contact"),
                               group=gname(d.get("group")), stage=sname(d.get("stage")), status=d.get("status"), cdate=d["cdate"],
                               new=p(d["cdate"]) >= start, intent=intent, signal=sig, estado=estado, ctx=ctx, dijo=dijo, qh=qh,
-                              human=bool(hum), last_h=last_h.isoformat() if last_h else "", events=events))
+                              human=bool(hum), last_h=last_h.isoformat() if last_h else "", events=events, became=became))
         hi = [i for i in items if (i["intent"] >= 7 or i["signal"]) and i["status"] != "2"]
-        new_hi = sorted([i for i in hi if i["new"]], key=lambda i: (-i["intent"], i["cdate"]))
-        chg = sorted([i for i in hi if not i["new"] and i["events"]], key=lambda i: -i["intent"])
+        # "Nuevos de mayor interés": llegaron en el período o la IA los calificó 7+ por primera vez en el período
+        # (la evaluación suele llegar 1-6 días después del lead, tras la conversación por WhatsApp).
+        new_hi = sorted([i for i in hi if i["new"] or i["became"]], key=lambda i: (-i["intent"], i["cdate"]))
+        chg = sorted([i for i in hi if not (i["new"] or i["became"]) and i["events"]], key=lambda i: -i["intent"])
         alerts = sorted([i for i in hi if not i["human"] and i["status"] == "0" and (now - p(i["cdate"])) > dt.timedelta(hours=48)
                          and not any(w in i["stage"] for w in ("Inscrito", "Perdido", "Cerrado", "Inactivo", "NO APLICA"))], key=lambda i: (-i["intent"], i["cdate"]))
         for i in new_hi[:30] + chg[:30] + alerts[:15]:
@@ -290,6 +297,11 @@ def main():
     open(os.path.join(a.out, "correo.html"), "w").write(render(report, now, start, back, (5, 5, 5), short=True))
     open(os.path.join(a.out, "reporte.txt"), "w").write(render_txt(report, now, start))
     print("OK", {k: (v["new_total"], len(v["new_hi"]), len(v["chg"]), len(v["alerts"])) for k, v in report["programs"].items()})
+    if a.send:
+        import enviar_resend
+        mid = enviar_resend.send(a.subject, open(os.path.join(a.out, "correo.html")).read(), open(os.path.join(a.out, "reporte.txt")).read(),
+                                 [os.path.join(a.out, "reporte_completo.html")], idempotency_key=f"tmi-{now:%Y-%m-%d}-{a.subject}")
+        print("ENVIADO", mid)
 
 
 # ---------------------------------------------------------------- formato
@@ -339,6 +351,8 @@ def deal_rows(lst, mode, ciaae=False, cap=25, short=False):
         ctx = e(i["dijo"] and f'"{i["dijo"][:120]}"' or i["ctx"][:(90 if short else 150)])
         if mode == "chg":
             ctx = "<b>" + e(" · ".join(i["events"][-2:] if short else i["events"][:4])) + "</b>" + ("" if short else (f"<br>{ctx}" if ctx else ""))
+        if mode == "new" and not i.get("new") and i.get("cdate"):
+            ctx = f"<i>Calificado en este período (lead del {fdate(i['cdate'])}).</i> " + ctx
         if mode == "alert":
             ctx = f"Sin gestión de asesor desde que entró ({fdate(i['cdate'])})." + ("" if short else (f"<br>{ctx}" if ctx else ""))
         rows.append([link, name, wa(i.get("phone")), e(i["code"]), e(i["stage"] or i["group"]), f"<b>{i['intent'] or '—'}</b>" + (" ★" if i["signal"] else ""), ctx])
@@ -379,7 +393,7 @@ def render(R, now, start, back, caps=(25, 15, 10), short=False):
                  + (f' {P["in_lq"]} de los nuevos siguen en Lead Qualification (llegan al asesor en unos días).' if P["in_lq"] else "")
                  + (f' <span style="color:#C00000"><b>{len(P["alerts"])}</b> de mayor interés llevan más de 48 h sin gestión de asesor.</span>' if P["alerts"] else "") + "</p>")
         head = ["Trato" if not ci else "Contacto", "Nombre", "Teléfono / WhatsApp"] + ([] if ci else ["Carrera", "Etapa"]) + ["Intención", "Contexto"]
-        for title, lst, mode in (("Nuevos de mayor interés", P["new_hi"], "new"), ("Cambios en tratos de mayor interés anteriores", P["chg"], "chg"), ("Alertas: mayor interés sin gestión (+48 h)", P["alerts"], "alert")):
+        for title, lst, mode in (("Nuevos de mayor interés (llegaron o la IA los calificó en el período)", P["new_hi"], "new"), ("Cambios en tratos de mayor interés anteriores", P["chg"], "chg"), ("Alertas: mayor interés sin gestión (+48 h)", P["alerts"], "alert")):
             if mode == "alert" and ci:
                 continue
             o.append(f'<p style="margin:6px 0 2px;font-weight:bold;font-size:13px">{title} ({len(lst)})</p>')
